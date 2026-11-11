@@ -112,6 +112,51 @@ set_target_properties(_vllm_fa2_sm80_fp8_C PROPERTIES
   CXX_STANDARD 20
   CXX_STANDARD_REQUIRED ON)
 
+# Preserve the independently validated GQA, mixed, and compact paths.
+file(READ "${VLLM_FA2_SM80_FP8_INCLUDE_DIR}/flash_fwd_kernel.h"
+  VLLM_SM80_OPTIMIZED_FA2_HEADER)
+string(REPLACE "flash::" "FLASH_NAMESPACE::"
+  VLLM_SM80_OPTIMIZED_FA2_HEADER "${VLLM_SM80_OPTIMIZED_FA2_HEADER}")
+set(VLLM_SM80_OPTIMIZED_INCLUDE_DIR
+  "${CMAKE_CURRENT_BINARY_DIR}/sm80_optimized_fa2_include")
+file(MAKE_DIRECTORY "${VLLM_SM80_OPTIMIZED_INCLUDE_DIR}")
+file(WRITE "${VLLM_SM80_OPTIMIZED_INCLUDE_DIR}/flash_fwd_kernel.h"
+  "${VLLM_SM80_OPTIMIZED_FA2_HEADER}")
+
+foreach(VLLM_SM80_VARIANT gqa mixed compact)
+  set(VLLM_SM80_VARIANT_DIR "${VLLM_FA2_SM80_FP8_DIR}/${VLLM_SM80_VARIANT}")
+  set(VLLM_SM80_VARIANT_TARGET "_vllm_fa2_sm80_fp8_${VLLM_SM80_VARIANT}_C")
+  set(VLLM_SM80_VARIANT_CUDA "${VLLM_SM80_VARIANT_DIR}/flash_fwd_sm80_fp8.cu")
+  set_gencode_flags_for_srcs(SRCS "${VLLM_SM80_VARIANT_CUDA}" CUDA_ARCHS "8.0")
+  define_gpu_extension_target(
+    ${VLLM_SM80_VARIANT_TARGET}
+    DESTINATION vllm_flash_attn
+    LANGUAGE CUDA
+    SOURCES
+      "${VLLM_SM80_VARIANT_DIR}/flash_api_sm80_fp8.cpp"
+      "${VLLM_SM80_VARIANT_DIR}/flash_api_sm80_fp8_torch_lib.cpp"
+      "${VLLM_SM80_VARIANT_CUDA}"
+    COMPILE_FLAGS ${VLLM_FA2_SM80_FP8_FLAGS}
+    USE_SABI 3
+    WITH_SOABI)
+  target_include_directories(${VLLM_SM80_VARIANT_TARGET} PRIVATE
+    ${VLLM_SM80_VARIANT_DIR}
+    ${VLLM_SM80_OPTIMIZED_INCLUDE_DIR}
+    ${vllm-flash-attn_SOURCE_DIR}/csrc/flash_attn
+    ${vllm-flash-attn_SOURCE_DIR}/csrc/flash_attn/src
+    ${vllm-flash-attn_SOURCE_DIR}/csrc/common
+    ${vllm-flash-attn_SOURCE_DIR}/csrc/cutlass/include)
+  target_compile_definitions(${VLLM_SM80_VARIANT_TARGET} PRIVATE
+    FLASH_NAMESPACE=sm80_fp8_${VLLM_SM80_VARIANT}
+    FLASHATTENTION_DISABLE_BACKWARD
+    FLASHATTENTION_DISABLE_DROPOUT
+    FLASHATTENTION_DISABLE_PYBIND
+    USE_CUDA
+    TORCH_TARGET_VERSION=0x020A000000000000ULL)
+  set_target_properties(${VLLM_SM80_VARIANT_TARGET} PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+endforeach()
+
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)

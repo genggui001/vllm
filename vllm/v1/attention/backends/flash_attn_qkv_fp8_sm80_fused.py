@@ -31,15 +31,79 @@ from vllm.v1.worker.workspace import (
 
 try:
     importlib.import_module("vllm.vllm_flash_attn._vllm_fa2_sm80_fp8_C")
+    importlib.import_module("vllm.vllm_flash_attn._vllm_fa2_sm80_fp8_gqa_C")
+    importlib.import_module("vllm.vllm_flash_attn._vllm_fa2_sm80_fp8_mixed_C")
+    importlib.import_module("vllm.vllm_flash_attn._vllm_fa2_sm80_fp8_compact_C")
 
     _EXTENSION_ERROR: str | None = None
 except ImportError as exc:
     _EXTENSION_ERROR = str(exc)
 
+
 logger = init_logger(__name__)
 
 _GROUP32_PREFILL_DEFAULT_BUDGET = 256 * 1024 * 1024
 _GROUP32_PREFILL_WORKSPACE_LIMIT = 1536 * 1024 * 1024
+
+
+def _use_compact_group32(batch, max_query, reserved_budget):
+    # Called only within the existing mixed FP8 dispatch, whose shape and
+    # density guards remain unchanged. Device descriptors select actual rows.
+    return 0 < batch <= 256 and max_query >= 512 and reserved_budget > 0
+
+
+def _group32_decode_num_splits(
+    requested: int,
+    batch: int,
+    max_query_len: int,
+    query_heads: int,
+    kv_heads: int,
+    head_size: int,
+) -> int:
+    """Bounded split policy using Graph-stable metadata only.
+
+    Q1 B8-64 uses 16 splits to distribute long KV reads across CTAs. Keep
+    automatic scheduling outside this tested batch range and retain the
+    existing Q2-8 policy. Explicit caller choices always take precedence.
+    Short KV can regress; adoption requires whole-model short/long comparison.
+    """
+    if requested == 0 and (query_heads, kv_heads, head_size) == (8, 4, 256):
+        if max_query_len == 1 and 8 <= batch <= 64:
+            return 16
+        if 2 <= max_query_len <= 8 and 22 <= batch <= 64:
+            return 8
+    return requested
+
+
+def _use_unstaged_mixed_group32(
+    total_query_tokens: int,
+    batch: int,
+    max_query_len: int,
+    max_seq_len: int,
+    query_heads: int,
+    kv_heads: int,
+    head_size: int,
+    reserved_prefill_budget: int,
+) -> bool:
+    """Only replace mixed calls which already use the unstaged FP8 kernel.
+
+    All inputs are existing metadata scalars or shapes. Actual row selection
+    happens on the GPU; neither CPU sequence ordering nor D2H copies are used.
+    Preserve both the default and expanded staging routes without alteration.
+    """
+    if batch < 2 or max_query_len <= 16:
+        return False
+    # Conservative density guard: the split launches lost throughput when
+    # many long queries shared the batch. This is metadata-only and merely
+    # narrows the existing private route; it does not infer row ordering.
+    if total_query_tokens > max_query_len + 8 * (batch - 1):
+        return False
+    if (query_heads, kv_heads, head_size) != (8, 4, 256):
+        return False
+    pages = (max_seq_len + 15) // 16
+    required = total_query_tokens * query_heads * (head_size * 2 + 4)
+    required += batch * pages * (4 * 16 * kv_heads * head_size + 4)
+    return required > max(_GROUP32_PREFILL_DEFAULT_BUDGET, reserved_prefill_budget)
 
 
 class FlashAttentionQkvFp8Sm80FusedMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -384,7 +448,7 @@ class FlashAttentionQkvFp8Sm80FusedImpl(FlashAttentionImpl):
         ):
             if prequantized_q:
                 raise ValueError("Group32 split-KV requires an unquantized query")
-            torch.ops._vllm_fa2_sm80_fp8_C.varlen_fwd_group32(
+            torch.ops._vllm_fa2_sm80_fp8_gqa_C.varlen_fwd_group32(
                 query,
                 key_cache,
                 value_cache,
@@ -399,7 +463,77 @@ class FlashAttentionQkvFp8Sm80FusedImpl(FlashAttentionImpl):
                 max(attn_metadata.max_seq_len, self._group32_decode_bound),
                 self.scale,
                 bool(attn_metadata.causal),
-                attn_metadata.max_num_splits,
+                _group32_decode_num_splits(
+                    attn_metadata.max_num_splits,
+                    attn_metadata.query_start_loc.numel() - 1,
+                    attn_metadata.max_query_len,
+                    query.shape[1],
+                    self.num_kv_heads,
+                    self.head_size,
+                ),
+            )
+            return output
+
+        if (
+            not attn_metadata.use_cascade
+            and not prequantized_q
+            and getattr(layer, "_sm80_group32_decode", False)
+            and _use_unstaged_mixed_group32(
+                num_actual_tokens,
+                attn_metadata.query_start_loc.numel() - 1,
+                attn_metadata.max_query_len,
+                attn_metadata.max_seq_len,
+                query.shape[1],
+                self.num_kv_heads,
+                self.head_size,
+                self._group32_prefill_budget,
+            )
+        ):
+            use_compact = _use_compact_group32(
+                attn_metadata.query_start_loc.numel() - 1,
+                attn_metadata.max_query_len,
+                self._group32_prefill_budget,
+            )
+            if use_compact:
+                (workspace,) = current_workspace_manager().get_simultaneous(
+                    ((self._group32_prefill_budget,), torch.uint8)
+                )
+                compact_ops = torch.ops._vllm_fa2_sm80_fp8_compact_C
+                mixed_fwd = compact_ops.varlen_fwd_group32_mixed_compact
+                mixed_extra: tuple[object, ...] = (
+                    self._group32_prefill_budget,
+                    workspace,
+                )
+            else:
+                mixed_fwd = (
+                    torch.ops._vllm_fa2_sm80_fp8_mixed_C.varlen_fwd_group32_mixed
+                )
+                mixed_extra = ()
+            mixed_fwd(
+                query,
+                key_cache,
+                value_cache,
+                actual_output,
+                attn_metadata.query_start_loc,
+                attn_metadata.seq_lens,
+                attn_metadata.block_table,
+                layer._q_scale,
+                layer._k_scale,
+                layer._v_scale,
+                attn_metadata.max_query_len,
+                attn_metadata.max_seq_len,
+                max(attn_metadata.max_seq_len, self._group32_decode_bound),
+                self.scale,
+                bool(attn_metadata.causal),
+                _group32_decode_num_splits(
+                    attn_metadata.max_num_splits,
+                    attn_metadata.query_start_loc.numel() - 1,
+                    8,
+                    query.shape[1],
+                    self.num_kv_heads,
+                    self.head_size,
+                ),
+                *mixed_extra,
             )
             return output
 

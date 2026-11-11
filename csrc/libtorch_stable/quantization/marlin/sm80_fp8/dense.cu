@@ -64,18 +64,20 @@ Plan select_plan(int64_t m, int64_t n, int64_t width) {
     return {Family::NarrowN, 16, 64, 1, 128, 32768};
   if (n == 6144 && width == 2048) {
     if (m <= 8) return {Family::DecodeQKV, 8, 256, 16, 128, 32768};
-    if (m == 2048 || m == 8192)
+    if (m >= 512 && m <= 8192)
       return {Family::FullAWide, 64, 512, 1, 256, 98304};
   }
   if (n == 2048 && width == 2048 && m <= 8)
     return {Family::DecodeOut, 8, 128, 16, 128, 32768};
   if (n == 2048 && (width == 2048 || width == 256)) {
-    if (m == 2048) return {Family::SharedA, 64, 128, 1, 128, 49152};
-    if (m == 8192) return {Family::Wide, 64, 512, 1, 256, 98304};
+    if (m >= 512 && m <= 4096) return {Family::SharedA, 64, 128, 1, 128, 49152};
+    if (m > 4096 && m <= 8192) return {Family::Wide, 64, 512, 1, 256, 98304};
   }
   if (n == 512 && width == 2048) {
-    if (m == 2048) return {Family::FullASplit, 64, 128, 2, 128, 49152};
-    if (m == 8192) return {Family::AsyncGate, 64, 128, 1, 128, 49152};
+    if (m >= 512 && m <= 4096)
+      return {Family::FullASplit, 64, 128, 2, 128, 49152};
+    if (m > 4096 && m <= 8192)
+      return {Family::AsyncGate, 64, 128, 1, 128, 49152};
   }
   if (n == 1024 && width == 4096) {
     if (m == 1024) return {Family::LastSplit, 80, 128, 2, 128, 53248};
@@ -211,73 +213,90 @@ Tensor dense_gemm(Tensor a, Tensor sa, Tensor w, Tensor sw, Tensor auxiliary,
       torch::stable::empty({m, pn}, ScalarType::BFloat16, std::nullopt, device);
   if (m == 0) return out;
   const auto plan = select_plan(m, n, width);
-  const bool fragment = plan.family == Family::FullASplit;
-  const bool last = plan.family == Family::LastSplit;
-  const bool extra = plan.family == Family::SmallNCompact ||
-                     plan.family == Family::AsyncFC ||
-                     plan.family == Family::AsyncGate;
-  const int64_t tiles = (m + plan.tile_m - 1) / plan.tile_m;
-  const int64_t nt = pn / plan.tile_n;
-  if (extra) {
-    const int64_t expected =
-        plan.family == Family::SmallNCompact
-            ? width / 16 * pn * 2
-            : width / 32 * (pn / plan.tile_n) * (plan.tile_n * 9);
-    STD_TORCH_CHECK(auxiliary.numel() == expected,
-                    "Missing prepared FP8 weight layout");
-  }
-  auto stream = get_current_cuda_stream(index);
-  auto fn = kernel_for(plan.family);
-  if (plan.shared > props.sharedMemPerBlock)
-    STD_TORCH_CHECK(
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             plan.shared) == cudaSuccess,
-        "Cannot configure SM80 FP8 shared memory");
-  Tensor partials, locks;
-  void* target = out.mutable_data_ptr();
-  void* temporary = nullptr;
-  int* lock_ptr = nullptr;
-  if (plan.split > 1) {
-    int64_t count = (fragment || last) ? plan.split * tiles * pn * plan.tile_m
-                                       : plan.split * m * pn;
-    STD_TORCH_CHECK(count <= INT32_MAX, "SM80 FP8 split workspace overflow");
-    partials =
-        torch::stable::empty({count}, ScalarType::Float, std::nullopt, device);
-    if (!last) target = partials.mutable_data_ptr();
-    if (fragment || last) temporary = partials.mutable_data_ptr();
-    if (last) {
-      locks = torch::stable::empty({tiles * nt}, ScalarType::Int, std::nullopt,
-                                   device);
-      lock_ptr = static_cast<int*>(locks.mutable_data_ptr());
-      STD_TORCH_CHECK(cudaMemsetAsync(lock_ptr, 0, tiles * nt * sizeof(int),
-                                      stream) == cudaSuccess,
-                      "Cannot initialize exclusive FP8 split workspace");
+  auto launch_plan = [&](const Plan& plan, int64_t m, int64_t row_offset) {
+    const bool fragment = plan.family == Family::FullASplit;
+    const bool last = plan.family == Family::LastSplit;
+    const bool extra = plan.family == Family::SmallNCompact ||
+                       plan.family == Family::AsyncFC ||
+                       plan.family == Family::AsyncGate;
+    const int64_t tiles = (m + plan.tile_m - 1) / plan.tile_m;
+    const int64_t nt = pn / plan.tile_n;
+    if (extra) {
+      const int64_t expected =
+          plan.family == Family::SmallNCompact
+              ? width / 16 * pn * 2
+              : width / 32 * (pn / plan.tile_n) * (plan.tile_n * 9);
+      STD_TORCH_CHECK(auxiliary.numel() == expected,
+                      "Missing prepared FP8 weight layout");
     }
+    auto stream = get_current_cuda_stream(index);
+    auto fn = kernel_for(plan.family);
+    if (plan.shared > props.sharedMemPerBlock)
+      STD_TORCH_CHECK(
+          cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               plan.shared) == cudaSuccess,
+          "Cannot configure SM80 FP8 shared memory");
+    Tensor partials, locks;
+    auto* output_ptr =
+        static_cast<nv_bfloat16*>(out.mutable_data_ptr()) + row_offset * pn;
+    void* target = output_ptr;
+    void* temporary = nullptr;
+    int* lock_ptr = nullptr;
+    if (plan.split > 1) {
+      int64_t count = (fragment || last) ? plan.split * tiles * pn * plan.tile_m
+                                         : plan.split * m * pn;
+      STD_TORCH_CHECK(count <= INT32_MAX, "SM80 FP8 split workspace overflow");
+      partials = torch::stable::empty({count}, ScalarType::Float, std::nullopt,
+                                      device);
+      if (!last) target = partials.mutable_data_ptr();
+      if (fragment || last) temporary = partials.mutable_data_ptr();
+      if (last) {
+        locks = torch::stable::empty({tiles * nt}, ScalarType::Int,
+                                     std::nullopt, device);
+        lock_ptr = static_cast<int*>(locks.mutable_data_ptr());
+        STD_TORCH_CHECK(cudaMemsetAsync(lock_ptr, 0, tiles * nt * sizeof(int),
+                                        stream) == cudaSuccess,
+                        "Cannot initialize exclusive FP8 split workspace");
+      }
+    }
+    fn<<<dim3(nt, tiles, plan.split), plan.threads, plan.shared, stream>>>(
+        reinterpret_cast<const int4*>(
+            static_cast<const uint8_t*>(a.const_data_ptr()) +
+            row_offset * width),
+        static_cast<const int4*>(extra ? auxiliary.const_data_ptr()
+                                       : w.const_data_ptr()),
+        static_cast<int4*>(target), static_cast<int4*>(temporary), nullptr,
+        static_cast<const float*>(sa.const_data_ptr()) +
+            row_offset * (width / 32),
+        static_cast<const int4*>(sw.const_data_ptr()), nullptr, nullptr,
+        nullptr, width / 32, m, pn, width, width, lock_ptr, false, false, true,
+        plan.shared, plan.split > 1 && !last, nullptr, nullptr);
+    if (fragment) {
+      reduce_fragment_partials<4, 2><<<dim3(nt, tiles), 128, 0, stream>>>(
+          static_cast<const float4*>(partials.const_data_ptr()), output_ptr, m,
+          pn, plan.split);
+    } else if (plan.split > 1 && !last) {
+      if (plan.family == Family::DecodeQKV && m == 8)
+        reduce_partials_fixed16<<<(m * pn + 255) / 256, 256, 0, stream>>>(
+            static_cast<const float*>(partials.const_data_ptr()), output_ptr,
+            m * pn, plan.split, false);
+      else
+        reduce_partials<<<(m * pn + 255) / 256, 256, 0, stream>>>(
+            static_cast<const float*>(partials.const_data_ptr()), output_ptr,
+            m * pn, plan.split, false);
+    }
+    STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                    "SM80 FP8 launch failed");
+  };
+  const bool tiled = plan.tile_m == 64;
+  if (tiled && m % 64 != 0) {
+    const int64_t full_rows = m / 64 * 64;
+    if (full_rows) launch_plan(plan, full_rows, 0);
+    const Plan tail = select_plan(m - full_rows, n, width);
+    launch_plan(tail, m - full_rows, full_rows);
+  } else {
+    launch_plan(plan, m, 0);
   }
-  fn<<<dim3(nt, tiles, plan.split), plan.threads, plan.shared, stream>>>(
-      static_cast<const int4*>(a.const_data_ptr()),
-      static_cast<const int4*>(extra ? auxiliary.const_data_ptr()
-                                     : w.const_data_ptr()),
-      static_cast<int4*>(target), static_cast<int4*>(temporary), nullptr,
-      static_cast<const float*>(sa.const_data_ptr()),
-      static_cast<const int4*>(sw.const_data_ptr()), nullptr, nullptr, nullptr,
-      width / 32, m, pn, width, width, lock_ptr, false, false, true,
-      plan.shared, plan.split > 1 && !last, nullptr, nullptr);
-  if (fragment) {
-    reduce_fragment_partials<4, 2><<<dim3(nt, tiles), 128, 0, stream>>>(
-        static_cast<const float4*>(partials.const_data_ptr()),
-        static_cast<nv_bfloat16*>(out.mutable_data_ptr()), m, pn, plan.split);
-  } else if (plan.split > 1 && !last) {
-    if (plan.family == Family::DecodeQKV && m == 8)
-      reduce_partials_fixed16<<<(m * pn + 255) / 256, 256, 0, stream>>>(
-          static_cast<const float*>(partials.const_data_ptr()),
-          out.mutable_data_ptr(), m * pn, plan.split, false);
-    else
-      reduce_partials<<<(m * pn + 255) / 256, 256, 0, stream>>>(
-          static_cast<const float*>(partials.const_data_ptr()),
-          out.mutable_data_ptr(), m * pn, plan.split, false);
-  }
-  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess, "SM80 FP8 launch failed");
   return out;
 }
 }  // namespace

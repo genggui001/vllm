@@ -1261,8 +1261,13 @@ def test_group32_decode_keeps_capture_split_bound_in_eager_fallback(
         impl.prepare_group32_decode()
     calls = []
     ops = torch.ops._vllm_fa2_sm80_fp8_C
-    for name, label in [("varlen_fwd", "original"), ("varlen_fwd_group32", "group32")]:
-        monkeypatch.setattr(ops, name, lambda *a, label=label: calls.append((label, a)))
+    for namespace, name, label in [
+        (ops, "varlen_fwd", "original"),
+        (torch.ops._vllm_fa2_sm80_fp8_gqa_C, "varlen_fwd_group32", "group32"),
+    ]:
+        monkeypatch.setattr(
+            namespace, name, lambda *a, label=label: calls.append((label, a))
+        )
     query = torch.empty((max_query, 16, 256), dtype=torch.bfloat16)
     output = torch.empty_like(query)
     cache = torch.empty((1, 8, 16, 512), dtype=torch.uint8)
@@ -1289,3 +1294,54 @@ def test_group32_decode_keeps_capture_split_bound_in_eager_fallback(
     assert args[7] is scale and args[8] is scale and args[9] is scale
     if group32 and max_query == 1:
         assert args[-1] == metadata.max_num_splits
+
+
+@pytest.mark.parametrize(
+    "batch,max_query,heads,requested,expected",
+    [
+        (8, 1, 8, 0, 16),
+        (64, 1, 8, 0, 16),
+        (7, 1, 8, 0, 0),
+        (65, 1, 8, 0, 0),
+        (22, 4, 8, 0, 8),
+        (21, 4, 8, 0, 0),
+        (32, 9, 8, 0, 0),
+        (32, 4, 16, 0, 0),
+        (32, 1, 8, 4, 4),
+    ],
+)
+def test_group32_split_selection_preserves_explicit_and_unsupported_shapes(
+    batch, max_query, heads, requested, expected
+):
+    from vllm.v1.attention.backends.flash_attn_qkv_fp8_sm80_fused import (
+        _group32_decode_num_splits,
+    )
+
+    assert (
+        _group32_decode_num_splits(requested, batch, max_query, heads, 4, 256)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "total,batch,max_query,max_kv,expected",
+    [
+        (473, 40, 317, 98317, True),
+        (1600, 56, 137, 24577, False),
+        (128, 32, 4, 98317, False),
+        (100, 1, 100, 98317, False),
+    ],
+)
+def test_group32_mixed_dispatch_limits_query_density(
+    total, batch, max_query, max_kv, expected
+):
+    from vllm.v1.attention.backends.flash_attn_qkv_fp8_sm80_fused import (
+        _use_unstaged_mixed_group32,
+    )
+
+    assert (
+        _use_unstaged_mixed_group32(
+            total, batch, max_query, max_kv, 8, 4, 256, 1536 * 1024**2
+        )
+        is expected
+    )
