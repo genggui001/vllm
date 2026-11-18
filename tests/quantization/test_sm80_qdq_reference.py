@@ -576,14 +576,27 @@ def test_norm_fp8_outputs_keep_qdq_and_residual_bits(rows):
     assert torch.equal(decoded.view(torch.int16), old[1].view(torch.int16))
 
 
-@pytest.fixture
-def group32_export_config():
+@pytest.fixture(
+    params=[
+        pytest.param(None, id="legacy-targets"),
+        pytest.param(
+            r"re:.*\.mlp\.experts(?:\.routed_experts)?\.\d+\.(gate_proj|up_proj|down_proj)$",
+            id="routed-experts-targets",
+        ),
+    ]
+)
+def group32_export_config(request):
     import json
     from pathlib import Path
 
-    return json.loads(
+    config = json.loads(
         (Path(__file__).parent / "fixtures" / "sm80_group32_export.json").read_text()
     )
+    if request.param is not None:
+        config["quantization_config"]["config_groups"]["group_0"]["targets"] = [
+            request.param
+        ]
+    return config
 
 
 @pytest.mark.parametrize(
@@ -623,7 +636,9 @@ def test_group32_auto_preserves_explicit_quantization(
         "w4a16",
         "dense_bf16_scales",
         "qkv_dynamic",
+        "missing_qkv",
         "wrong_targets",
+        "wrong_moe_targets",
         "ignore_all",
         "wrong_family",
     ],
@@ -648,8 +663,12 @@ def test_group32_auto_rejects_other_quantization_contracts(
         dense["weights"]["scale_dtype"] = "torch.bfloat16"
     elif mutation == "qkv_dynamic":
         quant["kv_cache_scheme"]["dynamic"] = True
+    elif mutation == "missing_qkv":
+        quant["kv_cache_scheme"] = None
     elif mutation == "wrong_targets":
         dense["targets"] = ["Linear"]
+    elif mutation == "wrong_moe_targets":
+        moe["targets"] = [r"re:.*mlp\..*"]
     elif mutation == "ignore_all":
         quant["ignore"] = ["re:.*"]
     else:

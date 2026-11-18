@@ -1,95 +1,92 @@
-# v0.29.0-sm80w4a8qkv8 安装说明
+# v0.29.0-sm80w4a8qkv8：Compact R930 组合修复版
 
-当前分支已合入 native-QDQ 精度修复及 BF16 SwiGLU 调度优化。
-下文原始发布 wheel 不包含这次源码更新；已有安装不会自动获得修复。
-请从当前分支构建新包，并使用独立版本号，例如
-`VLLM_VERSION_OVERRIDE=0.29.0+sm80w4a8qkv8.nativeqdq.cu132`，
-避免与原始 wheel 混淆。后端参数、自动选择和 OMP 环境继承方式保持不变。
+本次版本为 `0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132`。
+保留 Compact R930 的 FP8 Dense/KV 和 BF16 视觉计算路径，合入两项修复：
 
-发布 wheel：`vllm-0.29.0+sm80w4a8qkv8.cu132-cp312-cp312-linux_x86_64.whl`。
+- 自动识别 MoE targets 的旧 `experts.routed_experts.N` 和新 `experts.N`
+  写法，也支持 `experts(?:\.routed_experts)?\.\d+` 的可选前缀表达式。
+  原有权重、scale 和混合精度校验继续生效；这不是任意权重格式转换。
+- 配套 XGrammar 修复 Qwen XML 中带 `minLength`/`maxLength` 的字符串边界。
+  指定工具调用时，字符串不再错误吞入 `</parameter>` 和后续调用。
+  不修改用户 schema、采样、EOS 或生成限制，不增加重复阻断。
 
-验证环境为 Linux x86_64、CPython 3.12.14、PyTorch 2.13.0+cu132、
-CUDA 13.2、Triton 3.7.1、A100-SXM4-80GB，驱动 595.91.07，glibc 2.34。
-宿主编译参数采用 x86-64-v2。此包的 Python 标签为 cp312；它不是跨 Python
-版本或通用 manylinux 包。其他 Python、PyTorch 或 CUDA 组合请按构建脚本重新编译。
+## 必须一起安装两个 wheel
 
-## 安装到已有匹配环境
+复读修复位于 XGrammar 依赖中，单独更新 vLLM wheel 不够。
+通过 `VLLM_VERSION_OVERRIDE` 构建的 SM80 发布 wheel 元数据锁定 `xgrammar==0.2.8.dev0+qwenxml.3e3500e`。
+这是固定上游 PR [#989](https://github.com/mlc-ai/xgrammar/pull/989) 的私有构建，
+源码提交 `3e3500e9e8e4908575d0693f0e5812b73dd2dc93`，不是官方稳定版。
+配套 wheel、源代码归档、校验和和验证记录随本次发布交付。
 
-先激活具有上述 CUDA/PyTorch 依赖的虚拟环境，然后执行：
-
-```bash
-uv pip install --python .venv/bin/python --no-deps \
-  ./vllm-0.29.0+sm80w4a8qkv8.cu132-cp312-cp312-linux_x86_64.whl
-.venv/bin/python -c 'import vllm, torch; print(vllm.__version__, vllm.__file__, torch.__version__)'
-```
-
-这里 `.venv/bin/python` 应指向目标环境。验证时采用了独立 venv 安装该 wheel，
-共享已有依赖；确认加载位置来自该 venv 的 site-packages，并从该安装位置运行模型。
-没有将一次共享依赖的安装测试描述成在全新机器上重新下载并安装所有依赖。
-
-## 新建环境
-
-`runtime-cu132-constraints.txt` 记录本次验证环境的直接依赖版本。
-先配置能够提供这些版本的包源或离线 wheel 目录，尤其是
-`torch==2.13.0+cu132`、`torchvision==0.28.0+cu132`、
-`torchaudio==2.11.0+cpu`，再安装：
+在已有匹配依赖的环境中，进入下载目录后执行：
 
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python \
-  --constraint runtime-cu132-constraints.txt \
-  ./vllm-0.29.0+sm80w4a8qkv8.cu132-cp312-cp312-linux_x86_64.whl
+sha256sum -c SHA256SUMS
+uv pip install --python .venv/bin/python --offline --no-deps \
+  ./xgrammar-0.2.8.dev0+qwenxml.3e3500e-cp312-cp312-linux_x86_64.whl \
+  ./vllm-0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132-cp312-cp312-linux_x86_64.whl
+.venv/bin/python -c 'import importlib.metadata as m; import vllm, xgrammar; print(vllm.__version__, vllm.__file__); print(m.version("xgrammar"), xgrammar.__file__)'
 ```
 
-wheel 未捆绑 PyTorch、CUDA 运行库或模型权重。本模型的 JIT 路径需要可用的 CUDA toolkit 和 `nvcc`，请配置 `CUDA_HOME` 并激活匹配的编译器环境。CUDA/Triton 安装在非标准目录时，
-需按该环境设置 CUDA 头文件和库的查找路径；发布启动脚本没有写死构建机器的 Conda 路径。
-八个扩展的运行时库查找路径均已改为相对 site-packages 的路径，RECORD 校验记录已重建并核对。
+`.venv/bin/python` 应替换为实际目标环境的 Python 路径。不要继续使用实验时的
+`PYTHONPATH` 覆盖目录。完整重启服务后，两个包都应从目标环境的 site-packages 加载。
+新建环境时需先准备 `runtime-cu132-constraints.txt` 所列依赖，再同时安装两个 wheel。
+本包不捆绑 PyTorch、CUDA 运行库、TVM-FFI 或模型权重。
+
+目标环境为 Linux x86_64、CPython 3.12、PyTorch 2.13.0+cu132、CUDA 13.2、
+Triton 3.7.1 和 apache-tvm-ffi 0.1.11，GPU 为 A100（SM80）。
+验证采用独立 venv 共享既有依赖，不代表在全新系统上重新下载全部依赖的测试。
+配套 XGrammar 二进制需要 glibc >= 2.34、GLIBCXX_3.4.26 和 CXXABI_1.3.13。
+wheel 使用 `linux_x86_64` 标签，不声称通用 manylinux 或跨 Python/CUDA ABI 兼容。
+模型 JIT 路径还需要匹配的 CUDA toolkit、`nvcc` 和编译器环境。
 
 ## 启动
 
-使用随包交付的示例目录，或分支中的 `examples/others/sm80_w4a8qkv8`：
+沿用部署时的启动参数，包括 FP8 KV、Graph、MTP 和默认异步调度。
+使用 `<ggthink>` 权重时，插件需同时设置开始和结束标记：
 
-```bash
-source .venv/bin/activate
-export CUDA_HOME=/path/to/cuda-13.2
-export PATH="$CUDA_HOME/bin:$PATH"
-nvidia-smi --id=0,1
-CUDA_VISIBLE_DEVICES=0,1 bash serve.sh /path/to/calibrated_model \
-  --reasoning-parser qwen3
+```python
+from vllm.parser.qwen3 import Qwen3Parser
+
+Qwen3Parser.THINK_START = "<ggthink>"
+Qwen3Parser.THINK_END = "</ggthink>"
 ```
 
-从示例目录执行上面的 `serve.sh`，并保持 `compilation.json`、
-`qwen3_next_quantization.json` 与脚本在同一目录。模型需具有匹配的 W4 权重格式和
-校准 Q/K/V scale。示例覆盖的是已验证的 Qwen3-Next 布局，不会自动量化任意 BF16 模型。
-
-默认开启最佳 FP8 attention 与 fused MoE QDQ、exact 2048 graph；关闭 prefix cache
-和 cascade。默认 TP 等于可见卡数，最大上下文 262144，最大并发 256，batch budget
-2048，显存比例 0.8。脚本和算子均不设置 `OMP_NUM_THREADS`，直接继承用户环境；未设置时沿用原版 vLLM 的线程策略。可通过 `MAX_MODEL_LEN`、`TENSOR_PARALLEL_SIZE`、`PORT` 修改对应配置。
-
-在相同模型与 graph 配置下使用原生 FA2 + Marlin：
+实际 v20.1 部署示例（模型和插件路径按部署机器调整）：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 PROFILE=w4a16 bash serve.sh /path/to/calibrated_model
+CUDA_VISIBLE_DEVICES=0,1 vllm serve /sgl-workspace/sglang/pulse-v20-1-35b-a3b \
+  --dtype bfloat16 --kv-cache-dtype fp8_e4m3 \
+  --served-model-name Dayi-v20-1-35b-a3b \
+  --max-model-len 262144 --gpu-memory-utilization 0.9 \
+  --max-num-seqs 256 --max-cudagraph-capture-size 512 \
+  --tensor-parallel-size 2 --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser-plugin /sgl-workspace/sglang/qwen3_ggthink_plugin.py \
+  --reasoning-parser qwen3 \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+  --trust-remote-code --host 0.0.0.0 --port 8000
 ```
 
-## reasoning_content
+这里的 MTP 方法对应实际验证的 Qwen3.5 MoE 架构。其他模型应使用其匹配的方法。
+环境继承原 OMP/Torch 线程策略；不需要 BF16 QDQ 回退，也不需要关闭多模态。
 
-配置 reasoning parser 后，`/v1/chat/completions` 的普通消息和流式 delta
-在 `reasoning` 非 None 时同时输出相同的 `reasoning_content`。原字段继续保留，
-空字符串也会复制；没有 reasoning 时不新增此别名。实现沿用用户提供的 `setdefault`
-语义，不覆盖已有的同名 extra 字段。
+## 从源码构建
 
-## 从分支构建
-
-在匹配的 CUDA/PyTorch 构建环境中，进入该分支的仓库根目录：
+在已有 CMake、GCC、patchelf、wheel、TVM-FFI 的构建环境中，使用本次提供的固定源码归档：
 
 ```bash
-VLLM_VERSION_OVERRIDE=0.29.0+sm80w4a8qkv8.nativeqdq.cu132 \
+.venv/bin/python examples/others/sm80_w4a8qkv8/build-xgrammar-wheel.py \
+  /path/to/xgrammar-qwen-boundary-src.tar.gz \
+  /path/to/empty-xgrammar-build /path/to/companion-dist --cxx /usr/bin/g++
+VLLM_VERSION_OVERRIDE=0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132 \
+  WHEEL_OUTPUT_DIR=/path/to/empty-vllm-dist \
   bash examples/others/sm80_w4a8qkv8/build-wheel.sh
 ```
 
-脚本从源码构建 CUDA 扩展，再使用固定版本的 patchelf 与 wheel 工具修复 RPATH、
-重建 RECORD。其输出目录需仅包含本次构建的一个 vLLM wheel；可用 `WHEEL_OUTPUT_DIR`
-指定空目录。`MAX_JOBS` 默认 12，`NVCC_THREADS` 默认 1，目标架构默认 SM80。
+XGrammar 脚本校验源码归档 SHA256，独立编译并保留源码提交、编译器和库哈希，
+不下载依赖。vLLM 沿用 cu132/SM80 构建和相对 RPATH 修复流程。
+两个构建输出目录分开；vLLM 的 repair-wheel.py 要求目录中只有一个 vLLM wheel。
 
-本轮压力和速度验证为 A100、TP=2；TP=4 及其他模型没有在本轮做完整服务验收。
+针对工具 schema 边界、MoE 自动选择、原始请求及图文混合请求的回归结果见发布验证记录。
+本次不是重新进行全量 base/r/enr 评分，也不宣称所有 JSON Schema 组合已经验证。

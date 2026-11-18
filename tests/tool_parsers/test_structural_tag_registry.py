@@ -694,3 +694,41 @@ def test_kimi_k3_forced_tool_choice_builds_single_mandatory_call():
     response_only = _k3_response("no call here")
     assert _is_grammar_accept_string(grammar, ok)
     assert not _is_grammar_accept_string(grammar, response_only)
+
+
+@pytest.mark.parametrize("bounds", [{"minLength": 1}, {"minLength": 1, "maxLength": 5}])
+def test_qwen_named_bounded_string_cannot_consume_tool_delimiters(bounds):
+    """A bounded raw XML string must not absorb a second named tool call."""
+    tools = [
+        ChatCompletionToolsParam(
+            type="function",
+            function={
+                "name": "submit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "assessment": {"type": "string", **bounds},
+                    },
+                    "required": ["assessment"],
+                },
+            },
+        )
+    ]
+    tag = get_model_structural_tag(
+        model="qwen_3_coder",
+        tools=tools,
+        tool_choice=ChatCompletionNamedToolChoiceParam(
+            function=ChatCompletionNamedFunction(name="submit")
+        ),
+        reasoning=False,
+    )
+    grammar = Grammar.from_structural_tag(tag)
+    call = (
+        "<tool_call>\n<function=submit>\n"
+        "<parameter=assessment>hello</parameter>\n</function>\n</tool_call>"
+    )
+    assert _is_grammar_accept_string(grammar, call)
+    assert not _is_grammar_accept_string(grammar, call + "\n" + call)
+    assert not _is_grammar_accept_string(grammar, call.replace("hello", ""))
+    if "maxLength" in bounds:
+        assert not _is_grammar_accept_string(grammar, call.replace("hello", "longer"))

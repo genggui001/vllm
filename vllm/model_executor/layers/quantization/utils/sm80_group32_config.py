@@ -5,6 +5,9 @@
 from typing import Any
 
 MOE_TARGETS = {r"re:.*mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$"}
+MOE_TARGETS_WITH_ROUTED_EXPERTS = {
+    r"re:.*\.mlp\.experts(?:\.routed_experts)?\.\d+\.(gate_proj|up_proj|down_proj)$"
+}
 DENSE_TARGETS = {
     r"re:.*linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj)$",
     r"re:.*self_attn\.(q_proj|k_proj|v_proj|o_proj)$",
@@ -114,7 +117,7 @@ def _matches_export(hf: dict[str, Any]) -> bool:
         ):
             return False
         targets = set(targets)
-        if targets == MOE_TARGETS:
+        if targets in (MOE_TARGETS, MOE_TARGETS_WITH_ROUTED_EXPERTS):
             role, bits, kind, fmt = "moe", 4, "int", "pack-quantized"
         elif targets == DENSE_TARGETS:
             role, bits, kind, fmt = "dense", 8, "float", "float-quantized"

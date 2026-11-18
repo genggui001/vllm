@@ -1333,6 +1333,15 @@ def get_requirements() -> list[str]:
                 req = req.replace("nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl")
             if "humming-kernels[cu13]" in req and cuda_major == "12":
                 req = req.replace("humming-kernels[cu13]", "humming-kernels[cu12]")
+            if req.startswith("xgrammar ") and "sm80w4a8qkv8" in os.getenv(
+                "VLLM_VERSION_OVERRIDE", ""
+            ):
+                # SM80 releases ship the pinned XML-boundary companion wheel.
+                # Leave the upstream cross-platform dependency locks unchanged.
+                marker = req.partition(";")[2]
+                req = "xgrammar==0.2.8.dev0+qwenxml.3e3500e"
+                if marker:
+                    req += ";" + marker
             modified_requirements.append(req)
         requirements = modified_requirements
     elif _is_hip():
