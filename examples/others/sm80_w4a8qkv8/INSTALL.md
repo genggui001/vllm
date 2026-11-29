@@ -1,14 +1,12 @@
-# v0.29.0-sm80w4a8qkv8：Compact R930 组合修复版
+# v0.29.0-sm80w4a8qkv8 R177 安装与验证
 
 本次版本为 `0.29.0+sm80w4a8qkv8.g32.fp8r6mm.r177.20261130.cu132`。
-保留 Compact R930 的 FP8 Dense/KV 和 BF16 视觉计算路径，合入两项修复：
+R177 在 A100 上使用 checkpoint 的固定 Q/K/V scale，对 attention 概率做 E4M3 舍入。
+验证配置为 TP2，每个 rank 有 8 个 Q 头和 1 个 KV 头，head dimension 为 256。
+KV cache 保持每页 16 个 token。MoE targets 的两种写法和指定工具调用沿用上次发布的实现。
 
-- 自动识别 MoE targets 的旧 `experts.routed_experts.N` 和新 `experts.N`
-  写法，也支持 `experts(?:\.routed_experts)?\.\d+` 的可选前缀表达式。
-  原有权重、scale 和混合精度校验继续生效；这不是任意权重格式转换。
-- 配套 XGrammar 修复 Qwen XML 中带 `minLength`/`maxLength` 的字符串边界。
-  指定工具调用时，字符串不再错误吞入 `</parameter>` 和后续调用。
-  不修改用户 schema、采样、EOS 或生成限制，不增加重复阻断。
+启动日志中的 `R177 paged FP8 attention with fixed checkpoint scales` 表示已选中 R177。
+本次交付验证使用 v21 checkpoint-16384、FP8 KV、BF16 视觉、MTP 3 和 CUDA Graph。
 
 ## 必须一起安装两个 wheel
 
