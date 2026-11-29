@@ -17,7 +17,11 @@ build-backend = "setuptools.build_meta"
 name = "vllm"
 authors = [{name = "vLLM Team"}]
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE",
+    "csrc/attention/sm80_training_qdq/flash/LICENSE.txt",
+    "csrc/attention/sm80_training_qdq/CUTLASS-LICENSE.txt",
+]
 readme = "README.md"
 description = "A high-throughput and memory-efficient inference and serving engine for LLMs"
 classifiers = [

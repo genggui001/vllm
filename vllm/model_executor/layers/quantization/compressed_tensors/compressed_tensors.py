@@ -1161,6 +1161,26 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
             torch.zeros(n_scales, requires_grad=False)
         )
 
+        # Only a checkpoint with three loaded scalar scales can select the
+        # transposed-value layout. Track missing weights before buffers go live.
+        impl = getattr(layer, "impl", None)
+        if (
+            impl is not None
+            and type(impl).__name__ == "FlashAttentionQkvFp8Sm80FusedImpl"
+            and getattr(self.quant_config, "get_name", lambda: "")() == "sm80_group32"
+            and strategy == QuantizationStrategy.TENSOR
+            and layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and (impl.num_heads, impl.num_kv_heads, impl.head_size) == (8, 1, 256)
+            and impl.scale == 0.0625
+            and not getattr(layer, "calculate_kv_scales", False)
+        ):
+            from vllm.config import get_current_vllm_config
+
+            if get_current_vllm_config().kv_transfer_config is None:
+                layer._sm80_r177_expect_scales = True
+                for scale in (layer.q_scale, layer.k_scale, layer.v_scale):
+                    scale.data.fill_(float("nan"))
+
         # TP-aware loading for attn_head strategy follows attention head partitioning:
         # - q_scale is partitioned over query heads.
         # - k/v_scale is partitioned over kv heads when total_kv_heads >= tp_size,
@@ -1248,6 +1268,17 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
         layer._k_scale_float = _to_scalar(layer.k_scale)
         layer._v_scale_float = _to_scalar(layer.v_scale)
         layer._q_scale_float = _to_scalar(layer.q_scale)
+
+        if getattr(layer, "_sm80_r177_expect_scales", False):
+            import math
+
+            scales = (layer._q_scale_float, layer._k_scale_float, layer._v_scale_float)
+            if not all(math.isfinite(scale) and scale > 0 for scale in scales):
+                raise ValueError(
+                    f"Invalid fixed checkpoint Q/K/V scales for {layer.layer_name}"
+                )
+            layer._sm80_r177_static_scales = True
+            logger.debug("R177 checkpoint scales %s %s", layer.layer_name, scales)
 
         # Sync host (cpu) scale copies read by AITER fused kernels.
         layer._k_scale_cpu.fill_(layer._k_scale_float)

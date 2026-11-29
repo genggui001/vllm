@@ -450,6 +450,8 @@ class CommonAttentionMetadata:
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
+    sm80_prefix_source: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
 

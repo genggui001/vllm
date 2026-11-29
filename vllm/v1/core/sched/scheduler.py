@@ -463,6 +463,21 @@ class Scheduler(SchedulerInterface):
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)
+        # A long prompt can share its 2048-token step with decode. Near the
+        # start of a Mamba page, leave a full-sized piece for its second step.
+        if (
+            block_size == 2144
+            and self.vllm_config.model_config.quantization == "sm80_group32"
+            and self.max_num_scheduled_tokens == 2048
+            and 1920 <= num_new_tokens <= 2048
+            and end - start == num_new_tokens
+            and start % block_size == 0
+            and request.num_prompt_tokens - start >= block_size
+            and request.num_tokens == request.num_prompt_tokens
+            and not request.has_encoder_inputs
+            and self.connector is None
+        ):
+            return 1024
         return max(end - start, 0)
 
     def _get_local_prefix_cache_hit(

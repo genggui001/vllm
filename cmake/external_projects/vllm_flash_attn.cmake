@@ -157,6 +157,8 @@ foreach(VLLM_SM80_VARIANT gqa mixed compact)
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 endforeach()
 
+include(${CMAKE_SOURCE_DIR}/cmake/external_projects/sm80_training_qdq.cmake)
+
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)

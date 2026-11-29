@@ -107,7 +107,30 @@ def _use_unstaged_mixed_group32(
 
 
 class FlashAttentionQkvFp8Sm80FusedMetadataBuilder(FlashAttentionMetadataBuilder):
-    """Use the stock FA2 cascade heuristic and metadata representation."""
+    """Identify short decode rows preceding a long prefill."""
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        meta = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        meta.sm80_prefix_plan = None
+        if (
+            not fast_build
+            and common_prefix_len == 0
+            and self.dcp_world_size == 1
+            and not meta.use_cascade
+            and meta.mm_prefix_query_range_tensor is None
+            and meta.rswa_prefix_lens is None
+            and meta.max_query_len >= 128
+        ):
+            from vllm.v1.attention.ops.sm80_training_qdq.fresh_metadata import (
+                value_page_short_plan,
+            )
+
+            meta.sm80_prefix_plan = value_page_short_plan(common_attn_metadata, meta)
+        return meta
+
+    def update_draft_decode_metadata(self, metadata):
+        metadata.sm80_prefix_plan = None
+        return super().update_draft_decode_metadata(metadata)
 
 
 class FlashAttentionQkvFp8Sm80FusedBackend(FlashAttentionBackend):
@@ -365,6 +388,23 @@ class FlashAttentionQkvFp8Sm80FusedImpl(FlashAttentionImpl):
             *args, self._group32_prefill_budget, workspace
         )
 
+    def _uses_value_pages(self, layer):
+        # The writer can run before the first forward, including during graph capture.
+        # Bind the physical layout for the life of the layer and its backing cache.
+        enabled = (
+            getattr(layer, "_sm80_r177_static_scales", False)
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and self.scale == 0.0625
+            and (self.num_heads, self.num_kv_heads, self.head_size) == (8, 1, 256)
+            and not getattr(layer, "_qrope_prequantized_q", False)
+        )
+        previous = getattr(layer, "_sm80_value_pages", None)
+        if previous is None:
+            layer._sm80_value_pages = enabled
+        elif previous != enabled:
+            raise RuntimeError("Attention layout changed while KV pages were live")
+        return enabled
+
     def do_kv_cache_update(
         self,
         layer: AttentionLayer,
@@ -375,6 +415,10 @@ class FlashAttentionQkvFp8Sm80FusedImpl(FlashAttentionImpl):
     ) -> None:
         if kv_cache.dtype != torch.uint8:
             raise TypeError(f"Expected uint8 KV cache, got {kv_cache.dtype}")
+        if self._uses_value_pages(layer):
+            from vllm.v1.attention.ops.sm80_training_qdq.value_page_backend import write
+
+            return write(layer, key, value, kv_cache, slot_mapping)
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         reshape_and_cache_flash(
             key,
@@ -424,11 +468,27 @@ class FlashAttentionQkvFp8Sm80FusedImpl(FlashAttentionImpl):
             and num_actual_tokens == attn_metadata.query_start_loc.numel() - 1
             and query.shape[1] > self.num_kv_heads
         )
-        if not packed_decode and torch.cuda.is_current_stream_capturing():
+        # Value-page kernels skip requests with no scheduled query. In a
+        # replay their static output slots may still contain an older request.
+        if torch.cuda.is_current_stream_capturing() and (
+            not packed_decode or self._uses_value_pages(layer)
+        ):
             output[:num_actual_tokens].zero_()
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
+
+        if self._uses_value_pages(layer):
+            if not attn_metadata.causal:
+                raise NotImplementedError(
+                    "FP8 value pages require causal decoder attention"
+                )
+            from vllm.v1.attention.ops.sm80_training_qdq.value_page_backend import (
+                forward,
+            )
+
+            logger.info_once("R177 paged FP8 attention with fixed checkpoint scales")
+            return forward(layer, query, key_cache, value_cache, attn_metadata, output)
 
         prequantized_q = getattr(layer, "_qrope_prequantized_q", False)
         if prequantized_q:

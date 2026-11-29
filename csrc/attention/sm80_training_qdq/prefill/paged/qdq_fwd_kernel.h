@@ -1,0 +1,705 @@
+/******************************************************************************
+ * Copyright (c) 2024, Tri Dao.
+ ******************************************************************************/
+
+#pragma once
+
+#include "namespace_config.h"
+#include "philox_unpack.cuh"  // For at::cuda::philox::unpack
+
+#include <cute/tensor.hpp>
+
+#include <cutlass/cutlass.h>
+#include <cutlass/array.h>
+#include <cutlass/numeric_types.h>
+
+#include "block_info.h"
+#include "kernel_traits.h"
+#include "utils.h"
+#include "qdq_softmax.h"
+#include "qdq_k_address.cuh"
+#include "mask.h"
+#include "paged_load.cuh"
+#include "dropout.h"
+#include "rotary.h"
+
+namespace FLASH_NAMESPACE {
+
+using namespace cute;
+// For nonnegative x below 2^-6, the ULP of 2^14 is 2^-9. Round at
+// that spacing and subtract the exact offset; ties retain an even bit.
+__device__ __forceinline__ unsigned prefill_probability_word(float p) {
+  unsigned bits = __float_as_uint(p);
+  bits = (bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u;
+  return p < 0.015625f
+             ? __float_as_uint(__fsub_rn(__fadd_rn(16384.f, p), 16384.f))
+             : bits;
+}
+
+template <bool A_in_regs = false, typename Tensor0, typename Tensor1,
+          typename Tensor2, typename Tensor3, typename Tensor4,
+          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
+          typename ThrCopyA, typename ThrCopyB>
+__forceinline__ __device__ void gemm_qk_compact256(
+    Tensor0& acc, Tensor1& a, Tensor2& b, Tensor3 const& src_a,
+    Tensor4 const& src_b, TiledMma mma, TiledCopyA copy_a, TiledCopyB copy_b,
+    ThrCopyA thr_a, ThrCopyB thr_b) {
+  static_assert(!A_in_regs);
+  auto to_a = thr_a.retile_D(a);
+  Tensor to_b = thr_b.retile_D(b);
+  qdq256_detail::KCopy kcopy;
+  kcopy.init(src_b);
+
+  cute::copy(copy_a, src_a(_, _, _0{}), to_a(_, _, _0{}));
+  kcopy.template copy<0>(to_b);
+  for_each(make_seq<16>{}, [&](auto ki) {
+    constexpr int K = decltype(ki)::value;
+    if constexpr (K < 15) {
+      cute::copy(copy_a, src_a(_, _, Int<K + 1>{}), to_a(_, _, Int<K + 1>{}));
+      kcopy.template copy<K + 1>(to_b);
+    }
+    cute::gemm(mma, a(_, _, ki), b(_, _, ki), acc);
+  });
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+template <typename ElementAccum, typename Params, int kBlockM, bool Is_even_MN>
+__forceinline__ __device__ auto get_lse_tile_qdq256(
+    const Params& params, const int bidb, const int bidh, const int m_block,
+    const BlockInfo</*Varlen=*/!Is_even_MN>& binfo) {
+  // When params.unpadded_lse is false, LSE is written as (b, h, seqlen_q) -
+  // this is non-variable seqlen path. Otherwise, when
+  // params.seqlenq_ngroups_swapped is true, it is written as (h, seqlen_q, b)
+  // to account for seqlen_q <-> h swapping trick. Otherwise, it's written as
+  // (h, b, seqlen_q).
+  const bool varlen_q = params.unpadded_lse && !params.seqlenq_ngroups_swapped;
+  auto lse_offset = varlen_q ? binfo.q_offset(params.seqlen_q, 1, bidb) : 0;
+  auto gmem_ptr_lse = make_gmem_ptr(
+      reinterpret_cast<ElementAccum*>(params.softmax_lse_ptr) + lse_offset);
+
+  auto lse_shape = varlen_q ? make_shape(1, params.h, params.total_q)
+                            : make_shape(params.b, params.h, params.seqlen_q);
+  auto lse_stride =
+      params.seqlenq_ngroups_swapped
+          ? make_stride(1, params.seqlen_q * params.b, params.b)
+          : (params.unpadded_lse
+                 ? make_stride(params.h * params.total_q, params.total_q, 1)
+                 : make_stride(params.h * params.seqlen_q, params.seqlen_q, 1));
+
+  auto lse_layout = make_layout(lse_shape, lse_stride);
+  Tensor mLSE = make_tensor(gmem_ptr_lse, lse_layout);
+  auto mLSE_slice = varlen_q ? mLSE(0, bidh, _) : mLSE(bidb, bidh, _);
+  return local_tile(mLSE_slice, Shape<Int<kBlockM>>{}, make_coord(m_block));
+}
+
+template <typename Kernel_traits, bool Is_dropout, bool Is_causal,
+          bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K,
+          bool Is_softcap, bool Return_softmax, typename Params>
+__forceinline__ __device__ void compute_qdq256_attn_1rowblock(
+    const Params& params, const int bidb, const int bidh, const int m_block) {
+  using Element = typename Kernel_traits::Element;
+  using ElementAccum = typename Kernel_traits::ElementAccum;
+  using index_t = typename Kernel_traits::index_t;
+
+  // Shared memory.
+  extern __shared__ char smem_[];
+  auto* raw_codes =
+      reinterpret_cast<uint8_t*>(smem_ + Kernel_traits::kSmemSize);
+
+  // The thread index.
+  const int tidx = threadIdx.x;
+
+  constexpr int kBlockM = Kernel_traits::kBlockM;
+  constexpr int kBlockN = Kernel_traits::kBlockN;
+  constexpr int kHeadDim = Kernel_traits::kHeadDim;
+  constexpr int kNWarps = Kernel_traits::kNWarps;
+
+  auto seed_offset = at::cuda::philox::unpack(params.philox_args);
+  FLASH_NAMESPACE::Dropout dropout(
+      std::get<0>(seed_offset), std::get<1>(seed_offset),
+      params.p_dropout_in_uint8_t, bidb, bidh, tidx, params.h);
+
+  // Save seed and offset for backward, before any early exiting. Otherwise the
+  // 0-th thread block might exit early and no one saves the rng states.
+  if (Is_dropout && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+      tidx == 0) {
+    params.rng_state[0] = std::get<0>(seed_offset);
+    params.rng_state[1] = std::get<1>(seed_offset);
+  }
+
+  const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
+  if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
+
+  const int n_block_min =
+      !Is_local
+          ? 0
+          : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k -
+                         binfo.actual_seqlen_q - params.window_size_left) /
+                            kBlockN);
+  int n_block_max = cute::ceil_div(binfo.actual_seqlen_k, kBlockN);
+  if (Is_causal || Is_local) {
+    n_block_max = std::min(
+        n_block_max,
+        cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k -
+                           binfo.actual_seqlen_q + params.window_size_right,
+                       kBlockN));
+    // if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+    //     printf("m_block = %d, n_block_max = %d\n", m_block, n_block_max);
+    // }
+  }
+  // We exit early and write 0 to gO and gLSE. This also covers the case where
+  // actual_seqlen_k == 0. Otherwise we might read OOB elements from gK and gV.
+  if ((Is_causal || Is_local || !Is_even_MN) && n_block_max <= n_block_min) {
+    Tensor mO = make_tensor(
+        make_gmem_ptr(
+            reinterpret_cast<Element*>(params.o_ptr) +
+            binfo.q_offset(params.o_batch_stride, params.o_row_stride, bidb)),
+        make_shape(binfo.actual_seqlen_q, params.h, params.d),
+        make_stride(params.o_row_stride, params.o_head_stride, _1{}));
+    Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                           make_coord(m_block, 0));  // (kBlockM, kHeadDim)
+
+    Tensor gLSE =
+        get_lse_tile_qdq256<ElementAccum, Params, kBlockM, Is_even_MN>(
+            params, bidb, bidh, m_block, binfo);
+
+    typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
+    auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
+    Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
+    Tensor tOrO = make_tensor<Element>(shape(tOgO));
+    clear(tOrO);
+    // Construct identity layout for sO
+    Tensor cO = make_identity_tensor(make_shape(
+        size<0>(gO), size<1>(gO)));  // (BLK_M,BLK_K) -> (blk_m,blk_k)
+    // Repeat the partitioning with identity layouts
+    Tensor tOcO = gmem_thr_copy_O.partition_D(cO);
+    Tensor tOpO = make_tensor<bool>(make_shape(size<2>(tOgO)));
+    if (!Is_even_K) {
+#pragma unroll
+      for (int k = 0; k < size(tOpO); ++k) {
+        tOpO(k) = get<1>(tOcO(0, 0, k)) < params.d;
+      }
+    }
+    // Clear_OOB_K must be false since we don't want to write zeros to gmem
+    FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false,
+                          /*Clear_OOB_K=*/false>(
+        gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO,
+        binfo.actual_seqlen_q - m_block * kBlockM);
+#pragma unroll
+    for (int m = 0; m < size<1>(tOgO); ++m) {
+      const int row = get<0>(tOcO(0, m, 0));
+      if (row < binfo.actual_seqlen_q - m_block * kBlockM &&
+          get<1>(tOcO(0, m, 0)) == 0) {
+        gLSE(row) = -INFINITY;
+      }
+    }
+    if (params.output_f32 != nullptr) {
+      const int qbase = binfo.q_offset(params.seqlen_q, 1, bidb);
+      for (int i = tidx; i < kBlockM * params.d; i += blockDim.x) {
+        const int row = m_block * kBlockM + i / params.d;
+        const int col = i % params.d;
+        if (row < binfo.actual_seqlen_q)
+          params
+              .output_f32[((qbase + row) * params.h + bidh) * params.d + col] =
+              0.0f;
+      }
+    }
+    return;
+  }
+  // if (tidx == 0) { printf("m_block = %d, n_block_min = %d, n_block_max =
+  // %d\n", m_block, n_block_min, n_block_max); }
+
+  // We iterate over the blocks in reverse order. This is because the last block
+  // is the only one that needs masking when we read K and V from global memory.
+  // Moreover, iterating in reverse might save us 1 register (we just need
+  // n_block instead of both n_block and n_block_max).
+
+  const index_t row_offset_p =
+      ((bidb * params.h + bidh) * params.seqlen_q_rounded + m_block * kBlockM) *
+          params.seqlen_k_rounded +
+      (n_block_max - 1) * kBlockN;
+
+  Tensor mQ =
+      make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr) +
+                                binfo.q_offset(params.q_batch_stride,
+                                               params.q_row_stride, bidb)),
+                  make_shape(binfo.actual_seqlen_q, params.h, params.d),
+                  make_stride(params.q_row_stride, params.q_head_stride, _1{}));
+  Tensor gQ = local_tile(mQ(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                         make_coord(m_block, 0));  // (kBlockM, kHeadDim)
+  Tensor gP = make_tensor(
+      make_gmem_ptr(reinterpret_cast<Element*>(params.p_ptr) + row_offset_p),
+      Shape<Int<kBlockM>, Int<kBlockN>>{},
+      make_stride(params.seqlen_k_rounded, _1{}));
+
+  Tensor sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element*>(smem_)),
+                          typename Kernel_traits::SmemLayoutQ{});
+  // Q remains resident. K and V use the second tile in alternating CTA phases.
+  Tensor sK =
+      make_tensor(sQ.data() + size(sQ), typename Kernel_traits::SmemLayoutKV{});
+  Tensor sV = make_tensor(sK.data(), typename Kernel_traits::SmemLayoutKV{});
+  static_assert((cute::cosize(typename Kernel_traits::SmemLayoutQ{}) +
+                 cute::cosize(typename Kernel_traits::SmemLayoutKV{})) *
+                    sizeof(Element) <=
+                Kernel_traits::kSmemSize);
+  Tensor sVt =
+      make_tensor(sV.data(), typename Kernel_traits::SmemLayoutVtransposed{});
+  Tensor sVtNoSwizzle =
+      make_tensor(sV.data().get(),
+                  typename Kernel_traits::SmemLayoutVtransposedNoSwizzle{});
+
+  typename Kernel_traits::GmemTiledCopyQKV gmem_tiled_copy_QKV;
+  auto gmem_thr_copy_QKV = gmem_tiled_copy_QKV.get_thread_slice(tidx);
+
+  Tensor tQgQ = gmem_thr_copy_QKV.partition_S(gQ);
+  Tensor tQsQ = gmem_thr_copy_QKV.partition_D(sQ);
+  Tensor tKsK = gmem_thr_copy_QKV.partition_D(sK);
+  Tensor tVsV = gmem_thr_copy_QKV.partition_D(sV);
+
+  typename Kernel_traits::TiledMma tiled_mma;
+  auto thr_mma = tiled_mma.get_thread_slice(tidx);
+  Tensor tSrQ = thr_mma.partition_fragment_A(sQ);  // (MMA,MMA_M,MMA_K)
+  Tensor tSrK = thr_mma.partition_fragment_B(sK);  // (MMA,MMA_N,MMA_K)
+  Tensor tOrVt =
+      thr_mma.partition_fragment_B(sVtNoSwizzle);  // (MMA, MMA_K,MMA_N)
+
+  Tensor tSgS = thr_mma.partition_C(gP);
+
+  Tensor acc_o = partition_fragment_C(
+      tiled_mma, Shape<Int<kBlockM>, Int<kHeadDim>>{});  // MMA, MMA_M, MMA_K
+
+  //
+  // Copy Atom retiling
+  //
+
+  auto smem_tiled_copy_Q =
+      make_tiled_copy_A(typename Kernel_traits::SmemCopyAtom{}, tiled_mma);
+  auto smem_thr_copy_Q = smem_tiled_copy_Q.get_thread_slice(tidx);
+  // if (cute::thread0()) {smem_thr_copy_Q.print_all();}
+  Tensor tSsQ = smem_thr_copy_Q.partition_S(sQ);
+  // if (cute::thread0()) {print(tSsQ.layout()); printf("\n");}
+
+  auto smem_tiled_copy_K =
+      make_tiled_copy_B(typename Kernel_traits::SmemCopyAtom{}, tiled_mma);
+  auto smem_thr_copy_K = smem_tiled_copy_K.get_thread_slice(tidx);
+  Tensor tSsK = smem_thr_copy_K.partition_S(sK);
+
+  auto smem_tiled_copy_V = make_tiled_copy_B(
+      typename Kernel_traits::SmemCopyAtomTransposed{}, tiled_mma);
+  auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx);
+  Tensor tOsVt = smem_thr_copy_V.partition_S(sVt);
+
+  //
+  // PREDICATES
+  //
+
+  // // Allocate predicate tensors for m and n
+  // Tensor tQpQ = make_tensor<bool>(make_shape(size<1>(tQsQ), size<2>(tQsQ)),
+  // Stride<_1,_0>{}); Tensor tKVpKV =
+  // make_tensor<bool>(make_shape(size<1>(tKsK), size<2>(tKsK)),
+  // Stride<_1,_0>{});
+
+  // Construct identity layout for sQ and sK
+  Tensor cQ = make_identity_tensor(
+      make_shape(size<0>(sQ), size<1>(sQ)));  // (BLK_M,BLK_K) -> (blk_m,blk_k)
+  Tensor cKV = make_identity_tensor(
+      make_shape(size<0>(sK), size<1>(sK)));  // (BLK_N,BLK_K) -> (blk_n,blk_k)
+  // Tensor tScQ = thr_mma.partition_A(cQ);                           //
+  // (MMA,MMA_M,MMA_K) if (cute::thread0()) {
+  //     print(tScQ.layout()); printf("\n");
+  //     for (int i = 0; i < size(tScQ); ++i) {
+  //         printf("%d ", get<0>(tScQ(i)));
+  //     }
+  //     printf("\n");
+  //     for (int i = 0; i < size(tScQ); ++i) {
+  //         printf("%d ", get<1>(tScQ(i)));
+  //     }
+  //     printf("\n");
+  // }
+
+  // Repeat the partitioning with identity layouts
+  Tensor tQcQ = gmem_thr_copy_QKV.partition_S(
+      cQ);  // (ACPY,ACPY_M,ACPY_K) -> (blk_m,blk_k)
+  Tensor tKVcKV = gmem_thr_copy_QKV.partition_S(
+      cKV);  // (BCPY,BCPY_N,BCPY_K) -> (blk_n,blk_k)
+
+  // Allocate predicate tensors for k
+  Tensor tQpQ = make_tensor<bool>(make_shape(size<2>(tQsQ)));
+  Tensor tKVpKV = make_tensor<bool>(make_shape(size<2>(tKsK)));
+
+  // Set predicates for k bounds
+  if (!Is_even_K) {
+#pragma unroll
+    for (int k = 0; k < size(tQpQ); ++k) {
+      tQpQ(k) = get<1>(tQcQ(0, 0, k)) < params.d;
+    }
+#pragma unroll
+    for (int k = 0; k < size(tKVpKV); ++k) {
+      tKVpKV(k) = get<1>(tKVcKV(0, 0, k)) < params.d;
+    }
+  }
+
+  // Prologue
+
+  // We don't need to clear the sQ smem tiles since we'll only write out the
+  // valid outputs
+  stage_query_codes<kBlockM>(params, sQ, binfo, bidb, bidh, m_block);
+  __syncthreads();
+
+  int n_block = n_block_max - 1;
+  // We don't need to clear the sK smem tiles since we'll mask out the scores
+  // anyway.
+  prefetch_paged_codes(
+      params, raw_codes, static_cast<const uint8_t*>(params.k_ptr), bidb,
+      bidh / params.h_h_k_ratio, n_block, binfo.actual_seqlen_k,
+      params.k_batch_stride, params.k_row_stride, params.k_head_stride);
+  cute::cp_async_fence();
+  // if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z < 2) { print(tKgK); }
+  // __syncthreads();
+
+  clear(acc_o);
+
+  FLASH_NAMESPACE::QdqSoftmax256<2 * size<1>(acc_o)> softmax;
+
+  const float alibi_slope =
+      !Has_alibi || params.alibi_slopes_ptr == nullptr
+          ? 0.0f
+          : reinterpret_cast<float*>(params.alibi_slopes_ptr)
+                    [bidb * params.alibi_slopes_batch_stride + bidh] /
+                params.scale_softmax;
+  FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi> mask(
+      binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left,
+      params.window_size_right, alibi_slope);
+
+  // For performance reason, we separate out two kinds of iterations:
+  // those that need masking on S, and those that don't.
+  // We need masking on S for the very last block when K and V has length not
+  // multiple of kBlockN. We also need masking on S if it's causal, for the last
+  // ceil_div(kBlockM, kBlockN) blocks. We will have at least 1 "masking"
+  // iteration.
+
+  // If not even_N, then seqlen_k might end in the middle of a block. In that
+  // case we need to mask 2 blocks (e.g. when kBlockM == kBlockN), not just 1.
+  constexpr int n_masking_steps =
+      (!Is_causal && !Is_local)
+          ? 1
+          : ((Is_even_MN && Is_causal) ? cute::ceil_div(kBlockM, kBlockN)
+                                       : cute::ceil_div(kBlockM, kBlockN) + 1);
+#pragma unroll
+  for (int masking_step = 0; masking_step < n_masking_steps;
+       ++masking_step, --n_block) {
+    Tensor acc_s = partition_fragment_C(
+        tiled_mma,
+        Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+    clear(acc_s);
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    expand_prefetched_codes(raw_codes, sK);
+    __syncthreads();
+
+    // Advance gV
+    if (masking_step > 0) {
+      prefetch_paged_codes<true>(
+          params, raw_codes, static_cast<const uint8_t*>(params.v_ptr), bidb,
+          bidh / params.h_h_k_ratio, n_block, binfo.actual_seqlen_k,
+          params.v_batch_stride, params.v_row_stride, params.v_head_stride);
+    } else {
+      // Clear the smem tiles to account for predicated off loads
+      prefetch_paged_codes<true>(
+          params, raw_codes, static_cast<const uint8_t*>(params.v_ptr), bidb,
+          bidh / params.h_h_k_ratio, n_block, binfo.actual_seqlen_k,
+          params.v_batch_stride, params.v_row_stride, params.v_head_stride);
+    }
+    cute::cp_async_fence();
+
+    FLASH_NAMESPACE::gemm_qk_compact256<false>(
+        acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q,
+        smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K);
+    // if (cute::thread0()) { print(acc_s); }
+    if constexpr (Is_softcap) {
+      FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+    }
+
+    mask.template apply_mask<Is_causal, Is_even_MN>(
+        acc_s, n_block * kBlockN,
+        m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16);
+
+    // TODO: when we have key_padding_mask we'll need to Check_inf
+    masking_step == 0
+        ? softmax.template softmax_rescale_o<
+              /*Is_first=*/true, /*Check_inf=*/Is_causal || Is_local>(
+              acc_s, acc_o, params.scale_softmax)
+        : softmax.template softmax_rescale_o<
+              /*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local>(
+              acc_s, acc_o, params.scale_softmax);
+
+    // Convert acc_s from fp32 to fp16/bf16
+
+    if (params.history != nullptr) {
+      Tensor coords = thr_mma.partition_C(
+          make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+      Tensor coords_rc = make_tensor(
+          coords.data(),
+          FLASH_NAMESPACE::convert_layout_acc_rowcol(coords.layout()));
+      const int qbase = binfo.q_offset(params.seqlen_q, 1, bidb);
+#pragma unroll
+      for (int mi = 0; mi < size(softmax.row_max); ++mi) {
+        auto coord = coords_rc(mi, 0);
+        const int row = m_block * kBlockM + get<0>(coord);
+        if (get<1>(coord) == 0 && row < binfo.actual_seqlen_q) {
+          params.history[(n_block * params.h + bidh) * params.total_q + qbase +
+                         row] = softmax.row_max(mi);
+        }
+      }
+    }
+    auto rP = make_tensor_like<Element>(acc_s);
+    auto pairs = recast<unsigned>(rP);
+#pragma unroll
+    for (int i = 0; i < size(pairs); ++i) {
+      const unsigned lo = prefill_probability_word(acc_s(2 * i));
+      const unsigned hi = prefill_probability_word(acc_s(2 * i + 1));
+      pairs(i) = __byte_perm(lo, hi, 0x7632);
+    }
+
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    expand_prefetched_codes<true>(raw_codes, sV);
+    __syncthreads();
+    if (n_block > n_block_min) {
+      prefetch_paged_codes(
+          params, raw_codes, static_cast<const uint8_t*>(params.k_ptr), bidb,
+          bidh / params.h_h_k_ratio, n_block - 1, binfo.actual_seqlen_k,
+          params.k_batch_stride, params.k_row_stride, params.k_head_stride);
+      // This cp_async_fence needs to be in the if block, otherwise the
+      // synchronization isn't right and we get race conditions.
+      cute::cp_async_fence();
+    }
+    int block_row_idx = m_block * (kBlockM / 16) + tidx / 32;
+    int block_col_idx = n_block * (kBlockN / 32);
+    if (Return_softmax) {
+      Tensor rP_drop = make_fragment_like(rP);
+      cute::copy(rP, rP_drop);
+      dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
+          rP_drop, block_row_idx, block_col_idx, kNWarps);
+      cute::copy(rP_drop, tSgS);
+      tSgS.data() = tSgS.data() + (-kBlockN);
+    }
+    if (Is_dropout) {
+      dropout.apply_dropout(rP, block_row_idx, block_col_idx, kNWarps);
+    }
+
+    // Reshape rP from (MMA=4, MMA_M, MMA_N) to ((4, 2), MMA_M, MMA_N / 2)
+    // if using m16n8k16 or (4, MMA_M, MMA_N) if using m16n8k8.
+    Tensor tOrP = make_tensor(
+        rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<
+                       typename Kernel_traits::TiledMma>(rP.layout()));
+    // if (cute::thread0()) { print(tOrP); }
+    FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma,
+                             smem_tiled_copy_V, smem_thr_copy_V);
+    // if (cute::thread0()) { print(scores); }
+
+    // This check is at the end of the loop since we always have at least 1
+    // iteration
+    if (n_masking_steps > 1 && n_block <= n_block_min) {
+      --n_block;
+      break;
+    }
+  }
+
+  // These are the iterations where we don't need masking on S
+  for (; n_block >= n_block_min; --n_block) {
+    Tensor acc_s = partition_fragment_C(
+        tiled_mma,
+        Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+    clear(acc_s);
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    expand_prefetched_codes(raw_codes, sK);
+    __syncthreads();
+    prefetch_paged_codes<true>(
+        params, raw_codes, static_cast<const uint8_t*>(params.v_ptr), bidb,
+        bidh / params.h_h_k_ratio, n_block, binfo.actual_seqlen_k,
+        params.v_batch_stride, params.v_row_stride, params.v_head_stride);
+    cute::cp_async_fence();
+
+    FLASH_NAMESPACE::gemm_qk_compact256<false>(
+        acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q,
+        smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K);
+    if constexpr (Is_softcap) {
+      FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+    }
+
+    mask.template apply_mask</*Causal_mask=*/false, /*Is_even_MN=*/true>(
+        acc_s, n_block * kBlockN,
+        m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16);
+
+    softmax
+        .template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(
+            acc_s, acc_o, params.scale_softmax);
+
+    if (params.history != nullptr) {
+      Tensor coords = thr_mma.partition_C(
+          make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+      Tensor coords_rc = make_tensor(
+          coords.data(),
+          FLASH_NAMESPACE::convert_layout_acc_rowcol(coords.layout()));
+      const int qbase = binfo.q_offset(params.seqlen_q, 1, bidb);
+#pragma unroll
+      for (int mi = 0; mi < size(softmax.row_max); ++mi) {
+        auto coord = coords_rc(mi, 0);
+        const int row = m_block * kBlockM + get<0>(coord);
+        if (get<1>(coord) == 0 && row < binfo.actual_seqlen_q) {
+          params.history[(n_block * params.h + bidh) * params.total_q + qbase +
+                         row] = softmax.row_max(mi);
+        }
+      }
+    }
+    auto rP = make_tensor_like<Element>(acc_s);
+    auto pairs = recast<unsigned>(rP);
+#pragma unroll
+    for (int i = 0; i < size(pairs); ++i) {
+      const unsigned lo = prefill_probability_word(acc_s(2 * i));
+      const unsigned hi = prefill_probability_word(acc_s(2 * i + 1));
+      pairs(i) = __byte_perm(lo, hi, 0x7632);
+    }
+
+    FLASH_NAMESPACE::cp_async_wait<0>();
+    __syncthreads();
+    expand_prefetched_codes<true>(raw_codes, sV);
+    __syncthreads();
+    if (n_block > n_block_min) {
+      prefetch_paged_codes(
+          params, raw_codes, static_cast<const uint8_t*>(params.k_ptr), bidb,
+          bidh / params.h_h_k_ratio, n_block - 1, binfo.actual_seqlen_k,
+          params.k_batch_stride, params.k_row_stride, params.k_head_stride);
+      // This cp_async_fence needs to be in the if block, otherwise the
+      // synchronization isn't right and we get race conditions.
+      cute::cp_async_fence();
+    }
+    int block_row_idx = m_block * (kBlockM / 16) + tidx / 32;
+    int block_col_idx = n_block * (kBlockN / 32);
+    if (Return_softmax) {
+      Tensor rP_drop = make_fragment_like(rP);
+      cute::copy(rP, rP_drop);
+      dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
+          rP_drop, block_row_idx, block_col_idx, kNWarps);
+      cute::copy(rP_drop, tSgS);
+      tSgS.data() = tSgS.data() + (-kBlockN);
+    }
+    if (Is_dropout) {
+      dropout.apply_dropout(rP, block_row_idx, block_col_idx, kNWarps);
+    }
+
+    // Reshape rP from (MMA=4, MMA_M, MMA_N) to ((4, 2), MMA_M, MMA_N / 2)
+    // if using m16n8k16 or (4, MMA_M, MMA_N) if using m16n8k8.
+    Tensor tOrP = make_tensor(
+        rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<
+                       typename Kernel_traits::TiledMma>(rP.layout()));
+    FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma,
+                             smem_tiled_copy_V, smem_thr_copy_V);
+  }
+
+  // Epilogue
+
+  Tensor lse = softmax.template normalize_softmax_lse<Is_dropout>(
+      acc_o, params.scale_softmax_log2, *params.v_scale);
+
+  if (params.output_f32 != nullptr) {
+    Tensor coords = thr_mma.partition_C(
+        make_identity_tensor(Shape<Int<kBlockM>, Int<kHeadDim>>{}));
+    const int qbase = binfo.q_offset(params.seqlen_q, 1, bidb);
+#pragma unroll
+    for (int i = 0; i < size(acc_o); ++i) {
+      const int row = m_block * kBlockM + get<0>(coords(i));
+      const int col = get<1>(coords(i));
+      if (row < binfo.actual_seqlen_q && col < params.d) {
+        params.output_f32[((qbase + row) * params.h + bidh) * params.d + col] =
+            acc_o(i);
+      }
+    }
+  }
+
+  // Convert acc_o from fp32 to fp16/bf16
+  Tensor rO = FLASH_NAMESPACE::convert_type<Element>(acc_o);
+  Tensor sO = make_tensor(
+      sQ.data(), typename Kernel_traits::SmemLayoutO{});  // (SMEM_M,SMEM_N)
+  // Partition sO to match the accumulator partitioning
+  auto smem_tiled_copy_O =
+      make_tiled_copy_C(typename Kernel_traits::SmemCopyAtomO{}, tiled_mma);
+  auto smem_thr_copy_O = smem_tiled_copy_O.get_thread_slice(tidx);
+  Tensor taccOrO =
+      smem_thr_copy_O.retile_S(rO);  // ((Atom,AtomNum), MMA_M, MMA_N)
+  Tensor taccOsO =
+      smem_thr_copy_O.partition_D(sO);  // ((Atom,AtomNum),PIPE_M,PIPE_N)
+
+  // sO has the same size as sQ, so we don't need to sync here.
+  if (Kernel_traits::Share_Q_K_smem) {
+    __syncthreads();
+  }
+
+  cute::copy(smem_tiled_copy_O, taccOrO, taccOsO);
+
+  Tensor mO =
+      make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr) +
+                                binfo.q_offset(params.o_batch_stride,
+                                               params.o_row_stride, bidb)),
+                  make_shape(binfo.actual_seqlen_q, params.h, params.d),
+                  make_stride(params.o_row_stride, params.o_head_stride, _1{}));
+  Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
+                         make_coord(m_block, 0));  // (kBlockM, kHeadDim)
+  Tensor gLSE = get_lse_tile_qdq256<ElementAccum, Params, kBlockM, Is_even_MN>(
+      params, bidb, bidh, m_block, binfo);
+
+  typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
+  auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
+  Tensor tOsO =
+      gmem_thr_copy_O.partition_S(sO);  // ((Atom,AtomNum),ATOM_M,ATOM_N)
+  Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
+
+  __syncthreads();
+
+  Tensor tOrO = make_tensor<Element>(shape(tOgO));
+  cute::copy(gmem_tiled_copy_O, tOsO, tOrO);
+
+  Tensor caccO = make_identity_tensor(
+      Shape<Int<kBlockM>, Int<kHeadDim>>{});  // (BLK_M,BLK_K) -> (blk_m,blk_k)
+  Tensor taccOcO = thr_mma.partition_C(caccO);  // (MMA,MMA_M,MMA_K)
+  static_assert(decltype(size<0>(taccOcO))::value == 4);
+  // Convert to ((2, 2), MMA_M, MMA_K) then take only the row indices.
+  Tensor taccOcO_row =
+      logical_divide(taccOcO, Shape<_2>{})(make_coord(0, _), _, 0);
+  CUTE_STATIC_ASSERT_V(size(lse) == size(taccOcO_row));  // MMA_M
+  if (get<1>(taccOcO_row(0)) == 0) {
+#pragma unroll
+    for (int mi = 0; mi < size(lse); ++mi) {
+      const int row = get<0>(taccOcO_row(mi));
+      if (row < binfo.actual_seqlen_q - m_block * kBlockM) {
+        gLSE(row) = lse(mi);
+      }
+    }
+  }
+
+  // Construct identity layout for sO
+  Tensor cO = make_identity_tensor(
+      make_shape(size<0>(sO), size<1>(sO)));  // (BLK_M,BLK_K) -> (blk_m,blk_k)
+  // Repeat the partitioning with identity layouts
+  Tensor tOcO =
+      gmem_thr_copy_O.partition_D(cO);  // (ACPY,ACPY_M,ACPY_K) -> (blk_m,blk_k)
+  Tensor tOpO = make_tensor<bool>(make_shape(size<2>(tOgO)));
+  if (!Is_even_K) {
+#pragma unroll
+    for (int k = 0; k < size(tOpO); ++k) {
+      tOpO(k) = get<1>(tOcO(0, 0, k)) < params.d;
+    }
+  }
+  // Clear_OOB_K must be false since we don't want to write zeros to gmem
+  FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false,
+                        /*Clear_OOB_K=*/false>(
+      gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO,
+      binfo.actual_seqlen_q - m_block * kBlockM);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+}  // namespace FLASH_NAMESPACE

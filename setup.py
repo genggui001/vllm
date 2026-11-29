@@ -1020,6 +1020,9 @@ class precompiled_wheel_utils:
                             "vllm/vllm_flash_attn/_vllm_fa2_sm80_fp8_gqa_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa2_sm80_fp8_mixed_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa2_sm80_fp8_compact_C.abi3.so",
+                            "vllm/vllm_flash_attn/_vllm_sm80_packed_prefill_r166_C.abi3.so",
+                            "vllm/vllm_flash_attn/_vllm_sm80_packed_decode_r169_C.abi3.so",
+                            "vllm/vllm_flash_attn/_vllm_sm80_fixed_value_sectors_writer_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
@@ -1373,6 +1376,12 @@ if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
+    for name in (
+        "_vllm_sm80_packed_prefill_r166_C",
+        "_vllm_sm80_packed_decode_r169_C",
+        "_vllm_sm80_fixed_value_sectors_writer_C",
+    ):
+        ext_modules.append(CMakeExtension(name=f"vllm.vllm_flash_attn.{name}"))
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_sm80_fp8_C"))
     for variant in ("gqa", "mixed", "compact"):

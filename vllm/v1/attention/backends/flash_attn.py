@@ -302,6 +302,8 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
+    sm80_prefix_plan: tuple[int, int, int, int] | None = None
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,

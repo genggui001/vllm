@@ -1,6 +1,6 @@
 # v0.29.0-sm80w4a8qkv8：Compact R930 组合修复版
 
-本次版本为 `0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132`。
+本次版本为 `0.29.0+sm80w4a8qkv8.g32.fp8r6mm.r177.20261130.cu132`。
 保留 Compact R930 的 FP8 Dense/KV 和 BF16 视觉计算路径，合入两项修复：
 
 - 自动识别 MoE targets 的旧 `experts.routed_experts.N` 和新 `experts.N`
@@ -24,7 +24,7 @@
 sha256sum -c SHA256SUMS
 uv pip install --python .venv/bin/python --offline --no-deps \
   ./xgrammar-0.2.8.dev0+qwenxml.3e3500e-cp312-cp312-linux_x86_64.whl \
-  ./vllm-0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132-cp312-cp312-linux_x86_64.whl
+  ./vllm-0.29.0+sm80w4a8qkv8.g32.fp8r6mm.r177.20261130.cu132-cp312-cp312-linux_x86_64.whl
 .venv/bin/python -c 'import importlib.metadata as m; import vllm, xgrammar; print(vllm.__version__, vllm.__file__); print(m.version("xgrammar"), xgrammar.__file__)'
 ```
 
@@ -79,7 +79,7 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve /sgl-workspace/sglang/pulse-v20-1-35b-a3b \
 .venv/bin/python examples/others/sm80_w4a8qkv8/build-xgrammar-wheel.py \
   /path/to/xgrammar-qwen-boundary-src.tar.gz \
   /path/to/empty-xgrammar-build /path/to/companion-dist --cxx /usr/bin/g++
-VLLM_VERSION_OVERRIDE=0.29.0+sm80w4a8qkv8.g32.fp8r6mm.compactr930.tools.20261118.cu132 \
+VLLM_VERSION_OVERRIDE=0.29.0+sm80w4a8qkv8.g32.fp8r6mm.r177.20261130.cu132 \
   WHEEL_OUTPUT_DIR=/path/to/empty-vllm-dist \
   bash examples/others/sm80_w4a8qkv8/build-wheel.sh
 ```

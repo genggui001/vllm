@@ -109,6 +109,14 @@ class WorkspaceManager:
                 ],
             )
 
+    def current_capacity_bytes(self) -> int:
+        """Return the preallocated size of the active ubatch and lane."""
+        lane = _workspace_lane.get()
+        if lane >= self._num_lanes:
+            raise RuntimeError(f"Workspace lane {lane} is not configured")
+        slot = dbo_current_ubatch_id() * self._num_lanes + lane
+        return self._workspace_size_bytes(self._current_workspaces[slot])
+
     def is_locked(self) -> bool:
         """Check if workspace is locked."""
         return self._locked

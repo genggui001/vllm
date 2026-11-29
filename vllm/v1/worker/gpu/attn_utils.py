@@ -265,6 +265,7 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | torch.Tensor | Mapping[int, bool] = True,
     rswa_prefix_lens: torch.Tensor | None = None,
+    sm80_completed_prefill_cpu: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
@@ -311,6 +312,13 @@ def build_attn_metadata(
             rswa_prefix_lens=rswa_prefix_lens,
             **common_attn_metadata_extra_kwargs,
         )
+
+        if sm80_completed_prefill_cpu is not None:
+            common_attn_metadata.sm80_prefix_source = (
+                common_attn_metadata.query_start_loc,
+                common_attn_metadata.seq_lens,
+                sm80_completed_prefill_cpu,
+            )
 
         for attn_group in attn_groups[i]:
             attn_metadata_builder = attn_group.get_metadata_builder(0)

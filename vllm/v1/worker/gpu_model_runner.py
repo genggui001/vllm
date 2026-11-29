@@ -2482,6 +2482,19 @@ class GPUModelRunner(
             rswa_prefix_lens=rswa_prefix_lens,
         )
 
+        if (
+            max_query_len >= 128
+            and not for_cudagraph_capture
+            and ubatch_slices is None
+            and num_reqs == num_reqs_padded
+            and self.dcp_world_size == 1
+        ):
+            cm_base.sm80_prefix_source = (
+                cm_base.query_start_loc,
+                cm_base.seq_lens,
+                num_prompt_tokens_cpu,
+            )
+
         if self.dcp_world_size > 1:
             self.dcp_local_seq_lens.cpu[:num_reqs] = get_dcp_local_seq_lens(
                 self.optimistic_seq_lens_cpu[:num_reqs],

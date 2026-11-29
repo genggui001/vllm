@@ -381,6 +381,22 @@ class MambaHybridModelState(DefaultModelState):
                 input_batch, cudagraph_mode, attn_groups, for_capture
             ),
         )
+        # This per-request snapshot is already on the host. It lower-bounds
+        # the live device context even when MTP rejects outstanding draft tokens.
+        sm80_completed_prefill_cpu = None
+        if (
+            max_query_len >= 128
+            and not for_capture
+            and cudagraph_mode != CUDAGraphMode.FULL
+            and input_batch.max_query_len is None
+            and num_reqs == input_batch.num_reqs
+            and input_batch.query_start_loc.numel() == num_reqs + 1
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            sm80_completed_prefill_cpu = torch.from_numpy(
+                input_batch.num_computed_prefill_tokens_np
+            )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -396,6 +412,7 @@ class MambaHybridModelState(DefaultModelState):
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             model_specific_attn_metadata=mamba_attn_metadata,
+            sm80_completed_prefill_cpu=sm80_completed_prefill_cpu,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
